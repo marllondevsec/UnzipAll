@@ -1,35 +1,17 @@
-# Script para Windows: percorre todos os arquivos compactados na pasta indicada,
-# tenta descompactar cada um (tentativas repetidas em caso de erro) e apaga o
-# arquivo compactado quando a extração for bem-sucedida.
-
-import sys
 import os
-import time
-import shutil
+from pathlib import Path
 import zipfile
 import tarfile
+import shutil
 import subprocess
-from pathlib import Path
-from datetime import datetime
-
-ARCHIVE_EXTS = [
-    ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2",
-    ".7z", ".rar"
-]
-
-# Se quiser limitar tentativas, mude para um inteiro. None = tenta indefinidamente.
-MAX_RETRIES = None
-BASE_RETRY_DELAY = 2  # segundos, backoff exponencial
-
-def now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 def find_7z_executable():
-    # Tenta achar o 7z no PATH
-    prog = shutil.which("7z") or shutil.which("7z.exe")
-    if prog:
-        return prog
-    # Caminhos padrão do Windows
+    # procura nomes comuns
+    for name in ("7z", "7za", "p7zip", "7z.exe", "7za.exe"):
+        prog = shutil.which(name)
+        if prog:
+            return prog
+    # caminhos padrões do Windows
     candidates = [
         r"C:\Program Files\7-Zip\7z.exe",
         r"C:\Program Files (x86)\7-Zip\7z.exe"
@@ -38,6 +20,40 @@ def find_7z_executable():
         if os.path.isfile(c):
             return c
     return None
+
+def safe_join(base: Path, *parts) -> Path:
+    # cria path e resolve, garantindo que fique dentro de base
+    candidate = base.joinpath(*parts)
+    try:
+        resolved = candidate.resolve()
+    except Exception:
+        # se não der para resolver, recusa por segurança
+        raise RuntimeError("Falha ao resolver caminho de membro do arquivo.")
+    base_resolved = base.resolve()
+    # no Windows compare sem case sensitivity pode ser importante, mas resolve geralmente normaliza
+    if str(resolved).startswith(str(base_resolved) + os.sep) or str(resolved) == str(base_resolved):
+        return resolved
+    raise RuntimeError("Path traversal detectado (zip/tar) — abortando extração.")
+
+def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path):
+    for member in zf.namelist():
+        # ignorar entradas vazias
+        if not member:
+            continue
+        # normaliza com Path(parts) para suportar barras
+        parts = Path(member).parts
+        target = safe_join(dest_dir, *parts)
+        # opcional: limitar tamanho individual do arquivo aqui
+    zf.extractall(path=dest_dir)
+
+def safe_extract_tar(tf: tarfile.TarFile, dest_dir: Path):
+    for member in tf.getmembers():
+        if not member.name:
+            continue
+        # tarfile can contain absolute paths or .. entries
+        parts = Path(member.name).parts
+        safe_join(dest_dir, *parts)
+    tf.extractall(path=dest_dir)
 
 def extract_with_7z(archive_path, dest_dir, seven_zip_exe):
     cmd = [seven_zip_exe, "x", str(archive_path), f"-o{str(dest_dir)}", "-y"]
@@ -51,7 +67,7 @@ def extract_archive(archive_path, dest_dir, seven_zip_exe=None):
     archive_path = Path(archive_path)
     name = archive_path.name.lower()
 
-    # Detectar extensões compostas
+    # Detectar extensões compostas primeiro
     if name.endswith(".tar.gz") or name.endswith(".tgz"):
         ext = ".tar.gz"
     elif name.endswith(".tar.bz2") or name.endswith(".tbz2"):
@@ -61,80 +77,23 @@ def extract_archive(archive_path, dest_dir, seven_zip_exe=None):
 
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    if ext == ".zip":
-        with zipfile.ZipFile(archive_path, 'r') as zf:
-            zf.extractall(path=dest_dir)
-    elif ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2"):
-        with tarfile.open(archive_path, 'r:*') as tf:
-            tf.extractall(path=dest_dir)
-    elif ext in (".7z", ".rar"):
-        if not seven_zip_exe:
-            seven_zip_exe = find_7z_executable()
+    try:
+        if ext == ".zip":
+            with zipfile.ZipFile(archive_path, 'r') as zf:
+                safe_extract_zip(zf, dest_dir)
+        elif ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2"):
+            with tarfile.open(archive_path, 'r:*') as tf:
+                safe_extract_tar(tf, dest_dir)
+        elif ext in (".7z", ".rar"):
             if not seven_zip_exe:
-                raise FileNotFoundError("7z não encontrado. Instale 7-Zip e garanta que 7z.exe esteja no PATH.")
-        extract_with_7z(archive_path, dest_dir, seven_zip_exe)
-    else:
-        raise RuntimeError(f"Extensão não suportada: {archive_path}")
+                seven_zip_exe = find_7z_executable()
+                if not seven_zip_exe:
+                    raise FileNotFoundError("7z não encontrado. Instale 7-Zip/p7zip e garanta que 7z/7za esteja no PATH.")
+            extract_with_7z(archive_path, dest_dir, seven_zip_exe)
+        else:
+            raise RuntimeError(f"Extensão não suportada: {archive_path}")
+    except zipfile.BadZipFile:
+        raise RuntimeError("Arquivo zip inválido/corrompido.")
+    except tarfile.ReadError:
+        raise RuntimeError("Arquivo tar inválido/corrompido.")
     return True
-
-def is_archive(p: Path):
-    n = p.name.lower()
-    if any(n.endswith(x) for x in [".tar.gz", ".tar.bz2", ".tar"]):
-        return True
-    return p.suffix.lower() in ARCHIVE_EXTS
-
-def base_stem_from_name(name: str):
-    s = name
-    for ext in [".tar.gz", ".tar.bz2", ".tgz", ".tbz2", ".zip", ".tar", ".7z", ".rar"]:
-        if s.lower().endswith(ext):
-            return s[:-len(ext)]
-    return Path(name).stem
-
-def main(target_folder: str):
-    target = Path(target_folder).resolve()
-    if not target.is_dir():
-        print(f"{now()} [ERRO] Pasta não existe: {target}")
-        return
-
-    seven_zip_exe = find_7z_executable()
-    if seven_zip_exe:
-        print(f"{now()} [INFO] 7z encontrado em: {seven_zip_exe}")
-    else:
-        print(f"{now()} [INFO] 7z não encontrado. .7z e .rar não serão tratados a menos que você instale o 7-Zip.")
-
-    # Lista apenas arquivos na pasta (não entra em subpastas)
-    entries = sorted([p for p in target.iterdir() if p.is_file() and is_archive(p)])
-    if not entries:
-        print(f"{now()} [INFO] Nenhum arquivo compactado encontrado em {target}")
-        return
-
-    print(f"{now()} [INFO] {len(entries)} arquivo(s) compactado(s) encontrado(s). Iniciando...")
-
-    for archive in entries:
-        stem = base_stem_from_name(archive.name)
-        dest_dir = target / stem
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                print(f"{now()} [INFO] ({archive.name}) Tentativa #{attempt} -> extraindo para: {dest_dir}")
-                extract_archive(archive, dest_dir, seven_zip_exe=seven_zip_exe)
-                try:
-                    archive.unlink()
-                    print(f"{now()} [INFO] ({archive.name}) Extraído e arquivo compactado apagado.")
-                except Exception as e_del:
-                    print(f"{now()} [AVISO] Não foi possível apagar {archive}: {e_del}")
-                break
-            except Exception as e:
-                print(f"{now()} [ERRO] Falha ao extrair {archive.name} (tentativa #{attempt}): {e}")
-                if isinstance(MAX_RETRIES, int) and attempt >= MAX_RETRIES:
-                    print(f"{now()} [ERRO] Número máximo de tentativas ({MAX_RETRIES}) alcançado para {archive.name}. Pulando.")
-                    break
-                delay = BASE_RETRY_DELAY * (2 ** (min(attempt - 1, 6)))
-                print(f"{now()} [INFO] Aguardando {delay} segundos antes da próxima tentativa...")
-                time.sleep(delay)
-    print(f"{now()} [INFO] Processo finalizado.")
-
-if __name__ == "__main__":
-    tgt = sys.argv[1] if len(sys.argv) > 1 else "."
-    main(tgt)
